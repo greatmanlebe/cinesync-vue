@@ -898,7 +898,7 @@ onUnmounted(() => {
   --glass-bg: rgba(255, 255, 255, 0.66);
   --glass-bg-strong: rgba(255, 255, 255, 0.84);
   --glass-border: rgba(255, 255, 255, 0.9);
-  --hairline: rgba(15, 23, 42, 0.09);
+  --hairline: #0902c7;
   --ink-primary: #0f172a;
   --ink-secondary: #475569;
   --blue-accent: #0284c7;
@@ -1400,6 +1400,7 @@ button:active:not(:disabled),
 .chat-top h2 {
   font-size: 0.95rem;
   font-weight: 700;
+  color:#0902c7;
 }
 
 .chat-stream {
