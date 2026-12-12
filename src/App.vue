@@ -1003,7 +1003,7 @@ onUnmounted(() => {
   align-self: flex-start;
   font-size: 0.75rem;
   font-weight: 600;
-  color: var(--blue-accent-hover);
+  color: white;
   background-color: #0a95f1;
   padding: 5px 11px;
   border-radius: 999px;
@@ -1013,6 +1013,8 @@ onUnmounted(() => {
   font-size: 1.45rem;
   line-height: 1.25;
   letter-spacing: -0.02em;
+  color:#0a95f1;
+
 }
 
 .description {
