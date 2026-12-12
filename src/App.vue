@@ -43,6 +43,38 @@ const isPlaying = ref(false)
 const isRemoteAction = ref(false)
 const isWideMode = ref(false)
 
+const handleBarPlaybackClick = () => {
+  if (!videoRef.value) return
+  if (videoRef.value.paused) {
+    showOverlay.value = false
+    videoRef.value.play().catch(() => {})
+  } else {
+    showOverlay.value = true
+    videoRef.value.pause()
+  }
+}
+
+const onVideoPlay = () => {
+  showOverlay.value = false
+  emitVideoEvent('play')
+}
+
+const onVideoPause = () => {
+  showOverlay.value = true
+  emitVideoEvent('pause')
+}
+
+const handleScreenClick = () => {
+  if (!videoUrl.value) return
+  if (!isPlaying.value) {
+    showOverlay.value = true
+    return
+  }
+  showOverlay.value = !showOverlay.value
+}
+
+
+
 // Caméra seule (sans son) via WebRTC
 const cameraEnabled = ref(false)
 const cameraError = ref('')
@@ -692,8 +724,8 @@ onUnmounted(() => {
             @click="toggleCamera"
             title="Activer ou couper la caméra (sans son)"
           >
-            <Video v-if="cameraEnabled" :size="15" />
-            <VideoOff v-else :size="15" />
+            <Video v-if="cameraEnabled" :size="12" />
+            <VideoOff v-else :size="12" />
             <span>{{ cameraEnabled ? 'Caméra active' : 'Caméra' }}</span>
           </button>
 
@@ -704,8 +736,8 @@ onUnmounted(() => {
             @click="toggleWideMode"
             title="Grand écran avec chat"
           >
-            <Minimize2 v-if="isWideMode" :size="15" />
-            <Maximize2 v-else :size="15" />
+            <Minimize2 v-if="isWideMode" :size="12" />
+            <Maximize2 v-else :size="12" />
             <span>{{ isWideMode ? 'Réduire' : 'Grand écran' }}</span>
           </button>
         </div>
@@ -715,87 +747,87 @@ onUnmounted(() => {
 
         <!-- Vignettes caméras (vidéo seule, sans audio) -->
         <div v-if="hasAnyCamera" class="cam-strip">
-          <div v-if="cameraEnabled" class="cam-tile">
-            <video ref="localCamRef" autoplay playsinline muted></video>
-            <span class="cam-label">{{ username }} (Moi)</span>
-          </div>
+ 
+            <div v-if="cameraEnabled" class="cam-tile">
+              <video ref="localCamRef" autoplay playsinline muted></video>
+              <span class="cam-label">{{ username }} (Moi)</span>
+            </div>
 
-          <div
-            v-for="cam in remoteCameras"
-            :key="cam.peerId"
-            class="cam-tile"
-          >
-            <video
-              :ref="(el) => setRemoteVideoRef(cam.peerId, el)"
-              autoplay
-              playsinline
-              muted
-            ></video>
-            <span class="cam-label">{{ cam.user }}</span>
-          </div>
+            <div
+              v-for="cam in remoteCameras"
+              :key="cam.peerId"
+              class="cam-tile"
+            >
+              <video
+                :ref="(el) => setRemoteVideoRef(cam.peerId, el)"
+                autoplay
+                playsinline
+                muted
+              ></video>
+              <span class="cam-label">{{ cam.user }}</span>
+            </div>
         </div>
 
         <div
-          class="viewport"
-          @pointermove="revealOverlayTemporarily"
-          @touchstart.passive="revealOverlayTemporarily"
-        >
-          <video
-            v-if="videoUrl"
-            ref="videoRef"
-            :src="videoUrl"
-            controls
-            playsinline
-            @play="emitVideoEvent('play')"
-            @pause="emitVideoEvent('pause')"
-            @seeked="emitVideoEvent('seek')"
-          ></video>
+      class="viewport"
+      @click="handleScreenClick"
+    >
+      <video
+        v-if="videoUrl"
+        ref="videoRef"
+        :src="videoUrl"
+        playsinline
+        @play="onVideoPlay"
+        @pause="onVideoPause"
+        @seeked="emitVideoEvent('seek')"
+      ></video>
 
-          <div v-else class="viewport-empty">
-            <div class="empty-ring">
-              <Film :size="24" />
-            </div>
-            <p>Sélectionnez un fichier vidéo local pour démarrer la séance.</p>
-          </div>
-
-          <!-- Réactions flottantes -->
-          <div class="floating-layer" aria-hidden="true">
-            <div
-              v-for="item in floatingReactions"
-              :key="item.id"
-              class="floating-chip"
-              :style="{ left: item.left + '%', color: item.color }"
-            >
-              <component :is="item.icon" :size="18" />
-              <span>{{ item.sender }}</span>
-            </div>
-          </div>
-
-          <!-- Barre de contrôle givrée : masquée automatiquement pendant la lecture -->
-          <div
-            v-if="videoUrl"
-            :class="['frosted-overlay', { 'is-hidden': !showOverlay }]"
-          >
-            <button type="button" class="overlay-btn" @click="togglePlayback">
-              <Pause v-if="isPlaying" :size="15" />
-              <Play v-else :size="15" />
-              <span>{{ isPlaying ? 'Pause' : 'Lecture' }}</span>
-            </button>
-
-            <div class="reaction-strip">
-              <button
-                v-for="r in reactionOptions"
-                :key="r.id"
-                type="button"
-                class="reaction-btn"
-                :title="r.label"
-                @click="sendReaction(r.id)"
-              >
-                <component :is="r.icon" :size="15" :style="{ color: r.color }" />
-              </button>
-            </div>
-          </div>
+      <div v-else class="viewport-empty">
+        <div class="empty-ring">
+          <Film :size="24" />
         </div>
+        <p>Sélectionnez un fichier vidéo local pour démarrer la séance.</p>
+      </div>
+
+      <!-- Réactions flottantes -->
+      <div class="floating-layer" aria-hidden="true">
+        <div
+          v-for="item in floatingReactions"
+          :key="item.id"
+          class="floating-chip"
+          :style="{ left: item.left + '%', color: item.color }"
+        >
+          <component :is="item.icon" :size="18" />
+          <span>{{ item.sender }}</span>
+        </div>
+      </div>
+
+      <!-- Barre de contrôle givrée : visible en pause, masquée au clic sur Lecture, affichée au clic sur l'écran -->
+      <div
+        v-if="videoUrl"
+        :class="['frosted-overlay', { 'is-hidden': !showOverlay }]"
+        @click.stop
+      >
+        <button type="button" class="overlay-btn" @click="handleBarPlaybackClick">
+          <Pause v-if="isPlaying" :size="15" />
+          <Play v-else :size="15" />
+          <span>{{ isPlaying ? 'Pause' : 'Lecture' }}</span>
+        </button>
+
+        <div class="reaction-strip">
+          <button
+            v-for="r in reactionOptions"
+            :key="r.id"
+            type="button"
+            class="reaction-btn"
+            :title="r.label"
+            @click="sendReaction(r.id)"
+          >
+            <component :is="r.icon" :size="15" :style="{ color: r.color }" />
+          </button>
+        </div>
+      </div>
+    </div>
 
         <div v-if="!isWideMode" class="participants-section">
           <div class="participants-header">
@@ -972,7 +1004,7 @@ onUnmounted(() => {
   font-size: 0.75rem;
   font-weight: 600;
   color: var(--blue-accent-hover);
-  background-color: #e0f2fe;
+  background-color: #0a95f1;
   padding: 5px 11px;
   border-radius: 999px;
 }
@@ -1127,6 +1159,7 @@ button:active:not(:disabled),
 
 .cam-strip {
   display: flex;
+
   flex-wrap: wrap;
   gap: 10px;
 }
@@ -1134,7 +1167,7 @@ button:active:not(:disabled),
 .cam-tile {
   position: relative;
   width: 132px;
-  height: 84px;
+  height: 132px;
   border-radius: 12px;
   overflow: hidden;
   background-color: #0f172a;
@@ -1151,15 +1184,22 @@ button:active:not(:disabled),
 
 .cam-label {
   position: absolute;
+  top: 5px;
   left: 6px;
-  bottom: 5px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 0.68rem;
-  font-weight: 600;
-  color: #0f172a;
-  background: rgba(255, 255, 255, 0.84);
-  backdrop-filter: blur(8px);
+  max-width: calc(100% - 12px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 0.62rem;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: rgba(255, 255, 255, 0.88);
+  background: rgba(15, 23, 42, 0.38);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  pointer-events: none;
 }
 
 .viewport {
@@ -1204,12 +1244,11 @@ button:active:not(:disabled),
   align-items: center;
   justify-content: center;
 }
-
 .frosted-overlay {
   position: absolute;
   left: 12px;
   right: 12px;
-  bottom: 54px;
+  bottom: 12px;
   z-index: 3;
   padding: 8px 12px;
   border-radius: 14px;
