@@ -1,0 +1,19 @@
+{
+  "name": "cinesync-realtime",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "WATCH_ROOM",
+        "class_name": "WatchRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["WatchRoom"]
+    }
+  ]
+}
