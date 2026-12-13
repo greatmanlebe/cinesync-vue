@@ -19,18 +19,25 @@ import {
   Maximize2,
   Minimize2,
   Video,
-  VideoOff
+  VideoOff,
+  Mic,
+  MicOff
 } from 'lucide-vue-next'
 
-// URL du Worker Cloudflare (à définir dans .env : VITE_WS_URL=wss://cinesync-realtime.ton-sous-domaine.workers.dev)
 const WS_BASE_URL = import.meta.env.VITE_WS_URL || 'ws://127.0.0.1:8787'
+
+const getHttpBaseUrl = () => {
+  return WS_BASE_URL.replace(/^wss:\/\//i, 'https://')
+    .replace(/^ws:\/\//i, 'http://')
+    .replace(/\/$/, '')
+}
 
 // Identité & salle
 const userId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 const username = ref('Membre_' + Math.floor(100 + Math.random() * 900))
 const roomCode = ref('')
 const isJoined = ref(false)
-const connectionStatus = ref('disconnected') // disconnected | connecting | connected
+const connectionStatus = ref('disconnected')
 const copied = ref(false)
 
 // Vidéo locale, mode grand écran & synchronisation
@@ -43,53 +50,22 @@ const isPlaying = ref(false)
 const isRemoteAction = ref(false)
 const isWideMode = ref(false)
 
-const handleBarPlaybackClick = () => {
-  if (!videoRef.value) return
-  if (videoRef.value.paused) {
-    showOverlay.value = false
-    videoRef.value.play().catch(() => {})
-  } else {
-    showOverlay.value = true
-    videoRef.value.pause()
-  }
-}
-
-const onVideoPlay = () => {
-  showOverlay.value = false
-  emitVideoEvent('play')
-}
-
-const onVideoPause = () => {
-  showOverlay.value = true
-  emitVideoEvent('pause')
-}
-
-const handleScreenClick = () => {
-  if (!videoUrl.value) return
-  if (!isPlaying.value) {
-    showOverlay.value = true
-    return
-  }
-  showOverlay.value = !showOverlay.value
-}
-
-
-
-// Caméra seule (sans son) via WebRTC
+// Caméra et Micro (activables/désactivables séparément) via Cloudflare TURN/STUN
 const cameraEnabled = ref(false)
-const cameraError = ref('')
+const micEnabled = ref(false)
+const mediaError = ref('')
 const localCamRef = ref(null)
 const remoteVideoRefs = ref({})
-const remoteCameras = ref([])
-let localStream = null
-const peerConnections = new Map()
-const rtcConfig = {
-  iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-}
+const remoteAudioRefs = ref({})
+const remotePeers = ref([]) // [{ peerId, user, videoStream, audioStream, camOn, micOn }]
 
-// Affichage temporaire de la barre givrée pendant la lecture
+let localVideoStream = null
+let localAudioStream = null
+let cachedIceServers = [{ urls: 'stun:stun.cloudflare.com:3478' }]
+const peerConnections = new Map()
+
+// Affichage de la barre givrée
 const showOverlay = ref(true)
-let hideOverlayTimer = null
 
 // Présence, chat & réactions flottantes
 const participants = ref([])
@@ -114,35 +90,98 @@ const sendWs = (type, payload) => {
   }
 }
 
+const fetchIceServers = async () => {
+  try {
+    const res = await fetch(`${getHttpBaseUrl()}/turn-credentials`)
+    if (res.ok) {
+      const data = await res.json()
+      if (Array.isArray(data?.iceServers) && data.iceServers.length > 0) {
+        cachedIceServers = data.iceServers
+      }
+    }
+  } catch {
+    // Conserver le serveur STUN Cloudflare par défaut
+  }
+  return cachedIceServers
+}
+
 const setRemoteVideoRef = (peerId, el) => {
   if (el) {
     remoteVideoRefs.value[peerId] = el
-    const entry = remoteCameras.value.find((item) => item.peerId === peerId)
-    if (entry && el.srcObject !== entry.stream) {
-      el.srcObject = entry.stream
+    const peer = remotePeers.value.find((p) => p.peerId === peerId)
+    if (peer && el.srcObject !== peer.videoStream) {
+      el.srcObject = peer.videoStream || null
     }
   } else {
     delete remoteVideoRefs.value[peerId]
   }
 }
 
-const upsertRemoteCamera = (peerId, user, stream) => {
-  const idx = remoteCameras.value.findIndex((item) => item.peerId === peerId)
-  if (idx >= 0) {
-    remoteCameras.value[idx] = { peerId, user: user || remoteCameras.value[idx].user, stream }
-  } else {
-    remoteCameras.value.push({ peerId, user: user || 'Ami', stream })
-  }
-  nextTick(() => {
-    const el = remoteVideoRefs.value[peerId]
-    if (el && el.srcObject !== stream) {
-      el.srcObject = stream
+const setRemoteAudioRef = (peerId, el) => {
+  if (el) {
+    remoteAudioRefs.value[peerId] = el
+    const peer = remotePeers.value.find((p) => p.peerId === peerId)
+    if (peer && el.srcObject !== peer.audioStream) {
+      el.srcObject = peer.audioStream || null
     }
-  })
+  } else {
+    delete remoteAudioRefs.value[peerId]
+  }
 }
 
-const removeRemoteCamera = (peerId) => {
-  remoteCameras.value = remoteCameras.value.filter((item) => item.peerId !== peerId)
+const ensureRemotePeer = (peerId, peerUser) => {
+  let peer = remotePeers.value.find((p) => p.peerId === peerId)
+  if (!peer) {
+    peer = {
+      peerId,
+      user: peerUser || 'Ami',
+      videoStream: null,
+      audioStream: null,
+      camOn: false,
+      micOn: false
+    }
+    remotePeers.value.push(peer)
+  } else if (peerUser) {
+    peer.user = peerUser
+  }
+  return peer
+}
+
+const attachRemoteTrack = (peerId, peerUser, track) => {
+  const peer = ensureRemotePeer(peerId, peerUser)
+
+  if (track.kind === 'video') {
+    const stream = peer.videoStream || new MediaStream()
+    if (!stream.getTracks().includes(track)) {
+      stream.addTrack(track)
+    }
+    peer.videoStream = stream
+    peer.camOn = true
+    nextTick(() => {
+      const el = remoteVideoRefs.value[peerId]
+      if (el && el.srcObject !== stream) {
+        el.srcObject = stream
+      }
+    })
+  } else if (track.kind === 'audio') {
+    const stream = peer.audioStream || new MediaStream()
+    if (!stream.getTracks().includes(track)) {
+      stream.addTrack(track)
+    }
+    peer.audioStream = stream
+    peer.micOn = true
+    nextTick(() => {
+      const el = remoteAudioRefs.value[peerId]
+      if (el && el.srcObject !== stream) {
+        el.srcObject = stream
+        el.play().catch(() => {})
+      }
+    })
+  }
+}
+
+const removeRemotePeer = (peerId) => {
+  remotePeers.value = remotePeers.value.filter((p) => p.peerId !== peerId)
   const pc = peerConnections.get(peerId)
   if (pc) {
     pc.close()
@@ -150,18 +189,30 @@ const removeRemoteCamera = (peerId) => {
   }
 }
 
-const createPeerConnection = (peerId, peerUser) => {
+const getActiveLocalTracks = () => {
+  const tracks = []
+  if (localVideoStream && cameraEnabled.value) {
+    tracks.push(...localVideoStream.getVideoTracks())
+  }
+  if (localAudioStream && micEnabled.value) {
+    tracks.push(...localAudioStream.getAudioTracks())
+  }
+  return tracks
+}
+
+const createPeerConnection = async (peerId, peerUser) => {
   if (peerConnections.has(peerId)) {
     return peerConnections.get(peerId)
   }
 
-  const pc = new RTCPeerConnection(rtcConfig)
+  const iceServers = await fetchIceServers()
+  const pc = new RTCPeerConnection({ iceServers })
 
-  if (localStream) {
-    localStream.getVideoTracks().forEach((track) => {
-      pc.addTrack(track, localStream)
-    })
-  }
+  const localStreamForPeer = new MediaStream()
+  getActiveLocalTracks().forEach((track) => {
+    localStreamForPeer.addTrack(track)
+    pc.addTrack(track, localStreamForPeer)
+  })
 
   pc.onicecandidate = (event) => {
     if (event.candidate) {
@@ -174,15 +225,14 @@ const createPeerConnection = (peerId, peerUser) => {
   }
 
   pc.ontrack = (event) => {
-    const stream = event.streams?.[0]
-    if (stream) {
-      upsertRemoteCamera(peerId, peerUser, stream)
+    if (event.track) {
+      attachRemoteTrack(peerId, peerUser, event.track)
     }
   }
 
   pc.onconnectionstatechange = () => {
     if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-      removeRemoteCamera(peerId)
+      removeRemotePeer(peerId)
     }
   }
 
@@ -190,31 +240,49 @@ const createPeerConnection = (peerId, peerUser) => {
   return pc
 }
 
-const sendOfferToPeer = async (peerId, peerUser) => {
-  if (!cameraEnabled.value || !localStream) return
-  const pc = createPeerConnection(peerId, peerUser)
-  const offer = await pc.createOffer()
-  await pc.setLocalDescription(offer)
-  sendWs('rtc-offer', {
-    fromId: userId,
-    fromUser: username.value,
-    toId: peerId,
-    sdp: pc.localDescription
-  })
+const renegotiateWithAllPeers = async () => {
+  const targets = participants.value.filter((p) => p.id && p.id !== userId)
+  for (const target of targets) {
+    const existingPc = peerConnections.get(target.id)
+    if (existingPc) {
+      existingPc.close()
+      peerConnections.delete(target.id)
+    }
+    if (cameraEnabled.value || micEnabled.value) {
+      const pc = await createPeerConnection(target.id, target.user)
+      const offer = await pc.createOffer()
+      await pc.setLocalDescription(offer)
+      sendWs('rtc-offer', {
+        fromId: userId,
+        fromUser: username.value,
+        toId: target.id,
+        sdp: pc.localDescription
+      })
+    } else {
+      sendWs('rtc-leave', { fromId: userId })
+    }
+  }
 }
 
 const toggleCamera = async () => {
-  cameraError.value = ''
+  mediaError.value = ''
 
   if (cameraEnabled.value) {
-    stopCamera()
-    sendWs('rtc-leave', { fromId: userId })
+    if (localVideoStream) {
+      localVideoStream.getTracks().forEach((t) => t.stop())
+      localVideoStream = null
+    }
+    if (localCamRef.value) {
+      localCamRef.value.srcObject = null
+    }
+    cameraEnabled.value = false
     updatePresence()
+    await renegotiateWithAllPeers()
     return
   }
 
   try {
-    localStream = await navigator.mediaDevices.getUserMedia({
+    localVideoStream = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: 'user',
         width: { ideal: 320 },
@@ -225,42 +293,64 @@ const toggleCamera = async () => {
     cameraEnabled.value = true
     await nextTick()
     if (localCamRef.value) {
-      localCamRef.value.srcObject = localStream
+      localCamRef.value.srcObject = localVideoStream
     }
     updatePresence()
-    sendWs('rtc-join', {
-      fromId: userId,
-      fromUser: username.value
-    })
+    await renegotiateWithAllPeers()
   } catch {
-    cameraError.value = 'Caméra refusée ou indisponible sur cet appareil.'
+    mediaError.value = 'Caméra refusée ou indisponible sur cet appareil.'
     cameraEnabled.value = false
   }
 }
 
-const stopCamera = () => {
-  if (localStream) {
-    localStream.getTracks().forEach((track) => track.stop())
-    localStream = null
+const toggleMic = async () => {
+  mediaError.value = ''
+
+  if (micEnabled.value) {
+    if (localAudioStream) {
+      localAudioStream.getTracks().forEach((t) => t.stop())
+      localAudioStream = null
+    }
+    micEnabled.value = false
+    updatePresence()
+    await renegotiateWithAllPeers()
+    return
+  }
+
+  try {
+    localAudioStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true
+      },
+      video: false
+    })
+    micEnabled.value = true
+    updatePresence()
+    await renegotiateWithAllPeers()
+  } catch {
+    mediaError.value = 'Microphone refusé ou indisponible sur cet appareil.'
+    micEnabled.value = false
+  }
+}
+
+const stopAllLocalMedia = () => {
+  if (localVideoStream) {
+    localVideoStream.getTracks().forEach((t) => t.stop())
+    localVideoStream = null
+  }
+  if (localAudioStream) {
+    localAudioStream.getTracks().forEach((t) => t.stop())
+    localAudioStream = null
   }
   if (localCamRef.value) {
     localCamRef.value.srcObject = null
   }
   cameraEnabled.value = false
+  micEnabled.value = false
   peerConnections.forEach((pc) => pc.close())
   peerConnections.clear()
-}
-
-const revealOverlayTemporarily = () => {
-  showOverlay.value = true
-  if (hideOverlayTimer) clearTimeout(hideOverlayTimer)
-  if (isPlaying.value) {
-    hideOverlayTimer = setTimeout(() => {
-      if (isPlaying.value) {
-        showOverlay.value = false
-      }
-    }, 2800)
-  }
 }
 
 onMounted(() => {
@@ -321,13 +411,34 @@ const toggleReady = () => {
   updatePresence()
 }
 
-const togglePlayback = () => {
+const handleBarPlaybackClick = () => {
   if (!videoRef.value) return
   if (videoRef.value.paused) {
+    showOverlay.value = false
     videoRef.value.play().catch(() => {})
   } else {
+    showOverlay.value = true
     videoRef.value.pause()
   }
+}
+
+const onVideoPlay = () => {
+  showOverlay.value = false
+  emitVideoEvent('play')
+}
+
+const onVideoPause = () => {
+  showOverlay.value = true
+  emitVideoEvent('pause')
+}
+
+const handleScreenClick = () => {
+  if (!videoUrl.value) return
+  if (!isPlaying.value) {
+    showOverlay.value = true
+    return
+  }
+  showOverlay.value = !showOverlay.value
 }
 
 const resyncToCurrent = () => {
@@ -360,7 +471,6 @@ const spawnFloatingReaction = (reactionId, senderName) => {
 
 const sendReaction = (reactionId) => {
   if (!isJoined.value) return
-  revealOverlayTemporarily()
   spawnFloatingReaction(reactionId, username.value)
   sendWs('reaction', {
     reactionId,
@@ -421,17 +531,22 @@ const handleSocketMessage = async (event) => {
     return
   }
 
-  if (type === 'rtc-join' && payload) {
-    if (payload.fromId === userId) return
-    if (cameraEnabled.value) {
-      await sendOfferToPeer(payload.fromId, payload.fromUser)
-    }
-    return
-  }
-
   if (type === 'rtc-offer' && payload) {
     if (payload.toId !== userId || payload.fromId === userId) return
-    const pc = createPeerConnection(payload.fromId, payload.fromUser)
+    const oldPc = peerConnections.get(payload.fromId)
+    if (oldPc) {
+      oldPc.close()
+      peerConnections.delete(payload.fromId)
+    }
+    const existing = remotePeers.value.find((p) => p.peerId === payload.fromId)
+    if (existing) {
+      existing.videoStream = null
+      existing.audioStream = null
+      existing.camOn = false
+      existing.micOn = false
+    }
+
+    const pc = await createPeerConnection(payload.fromId, payload.fromUser)
     await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp))
     const answer = await pc.createAnswer()
     await pc.setLocalDescription(answer)
@@ -467,7 +582,7 @@ const handleSocketMessage = async (event) => {
 
   if (type === 'rtc-leave' && payload) {
     if (payload.fromId === userId) return
-    removeRemoteCamera(payload.fromId)
+    removeRemotePeer(payload.fromId)
   }
 }
 
@@ -479,6 +594,8 @@ const connectWebSocket = (code) => {
   }
 
   connectionStatus.value = 'connecting'
+  fetchIceServers()
+
   const wsUrl = `${WS_BASE_URL.replace(/\/$/, '')}/?room=${encodeURIComponent(code)}`
   const ws = new WebSocket(wsUrl)
   socket = ws
@@ -487,9 +604,6 @@ const connectWebSocket = (code) => {
     connectionStatus.value = 'connected'
     isJoined.value = true
     updatePresence()
-    if (cameraEnabled.value) {
-      sendWs('rtc-join', { fromId: userId, fromUser: username.value })
-    }
   }
 
   ws.onmessage = handleSocketMessage
@@ -525,8 +639,8 @@ const leaveRoom = async () => {
   if (reconnectTimer) clearTimeout(reconnectTimer)
 
   sendWs('rtc-leave', { fromId: userId })
-  stopCamera()
-  remoteCameras.value = []
+  stopAllLocalMedia()
+  remotePeers.value = []
 
   if (isWideMode.value) {
     isWideMode.value = false
@@ -555,7 +669,8 @@ const updatePresence = () => {
     user: username.value,
     ready: isReady.value,
     hasFile: !!videoUrl.value,
-    camOn: cameraEnabled.value
+    camOn: cameraEnabled.value,
+    micOn: micEnabled.value
   })
 }
 
@@ -563,10 +678,8 @@ const emitVideoEvent = (action) => {
   isPlaying.value = action === 'play'
 
   if (action === 'play') {
-    if (hideOverlayTimer) clearTimeout(hideOverlayTimer)
     showOverlay.value = false
   } else if (action === 'pause') {
-    if (hideOverlayTimer) clearTimeout(hideOverlayTimer)
     showOverlay.value = true
   }
 
@@ -613,16 +726,15 @@ const allReady = computed(() => {
   return participants.value.length > 0 && participants.value.every((p) => p.ready)
 })
 
-const hasAnyCamera = computed(() => {
-  return cameraEnabled.value || remoteCameras.value.length > 0
+const hasAnyMedia = computed(() => {
+  return cameraEnabled.value || remotePeers.value.some((p) => p.camOn || p.micOn)
 })
 
 onUnmounted(() => {
   manualLeave = true
   if (reconnectTimer) clearTimeout(reconnectTimer)
-  if (hideOverlayTimer) clearTimeout(hideOverlayTimer)
   document.removeEventListener('fullscreenchange', syncFullscreenState)
-  stopCamera()
+  stopAllLocalMedia()
   if (socket) socket.close()
   if (videoUrl.value) URL.revokeObjectURL(videoUrl.value)
 })
@@ -720,13 +832,24 @@ onUnmounted(() => {
 
           <button
             type="button"
-            :class="['frosted-btn', { 'cam-active': cameraEnabled }]"
+            :class="['frosted-btn', { 'media-active': cameraEnabled }]"
             @click="toggleCamera"
-            title="Activer ou couper la caméra (sans son)"
+            title="Activer ou désactiver la caméra"
           >
-            <Video v-if="cameraEnabled" :size="12" />
-            <VideoOff v-else :size="12" />
-            <span>{{ cameraEnabled ? 'Caméra active' : 'Caméra' }}</span>
+            <Video v-if="cameraEnabled" :size="15" />
+            <VideoOff v-else :size="15" />
+            <span>{{ cameraEnabled ? 'Caméra on' : 'Caméra' }}</span>
+          </button>
+
+          <button
+            type="button"
+            :class="['frosted-btn', { 'media-active': micEnabled }]"
+            @click="toggleMic"
+            title="Activer ou désactiver le micro"
+          >
+            <Mic v-if="micEnabled" :size="15" />
+            <MicOff v-else :size="15" />
+            <span>{{ micEnabled ? 'Micro on' : 'Micro' }}</span>
           </button>
 
           <button
@@ -736,98 +859,105 @@ onUnmounted(() => {
             @click="toggleWideMode"
             title="Grand écran avec chat"
           >
-            <Minimize2 v-if="isWideMode" :size="12" />
-            <Maximize2 v-else :size="12" />
+            <Minimize2 v-if="isWideMode" :size="15" />
+            <Maximize2 v-else :size="15" />
             <span>{{ isWideMode ? 'Réduire' : 'Grand écran' }}</span>
           </button>
         </div>
 
-        <p v-if="cameraError" class="cam-error">{{ cameraError }}</p>
+        <p v-if="mediaError" class="media-error">{{ mediaError }}</p>
         <p v-if="videoName && !isWideMode" class="source-caption">Fichier : {{ videoName }}</p>
 
-        <!-- Vignettes caméras (vidéo seule, sans audio) -->
-        <div v-if="hasAnyCamera" class="cam-strip">
- 
-            <div v-if="cameraEnabled" class="cam-tile">
-              <video ref="localCamRef" autoplay playsinline muted></video>
-              <span class="cam-label">{{ username }} (Moi)</span>
-            </div>
+        <!-- Vignettes caméras & badges micro -->
+        <div v-if="hasAnyMedia" class="cam-strip">
+          <div v-if="cameraEnabled" class="cam-tile">
+            <video ref="localCamRef" autoplay playsinline muted></video>
+            <span class="cam-label">{{ username }} (Moi)</span>
+          </div>
 
-            <div
-              v-for="cam in remoteCameras"
-              :key="cam.peerId"
-              class="cam-tile"
-            >
+          <template v-for="peer in remotePeers" :key="peer.peerId">
+            <div v-if="peer.camOn" class="cam-tile">
               <video
-                :ref="(el) => setRemoteVideoRef(cam.peerId, el)"
+                :ref="(el) => setRemoteVideoRef(peer.peerId, el)"
                 autoplay
                 playsinline
                 muted
               ></video>
-              <span class="cam-label">{{ cam.user }}</span>
+              <span class="cam-label">{{ peer.user }}</span>
             </div>
+
+            <span v-if="peer.micOn" class="mic-badge">
+              <Mic :size="13" />
+              <span>{{ peer.user }}</span>
+            </span>
+
+            <audio
+              :ref="(el) => setRemoteAudioRef(peer.peerId, el)"
+              autoplay
+            ></audio>
+          </template>
         </div>
 
         <div
-      class="viewport"
-      @click="handleScreenClick"
-    >
-      <video
-        v-if="videoUrl"
-        ref="videoRef"
-        :src="videoUrl"
-        playsinline
-        @play="onVideoPlay"
-        @pause="onVideoPause"
-        @seeked="emitVideoEvent('seek')"
-      ></video>
-
-      <div v-else class="viewport-empty">
-        <div class="empty-ring">
-          <Film :size="24" />
-        </div>
-        <p>Sélectionnez un fichier vidéo local pour démarrer la séance.</p>
-      </div>
-
-      <!-- Réactions flottantes -->
-      <div class="floating-layer" aria-hidden="true">
-        <div
-          v-for="item in floatingReactions"
-          :key="item.id"
-          class="floating-chip"
-          :style="{ left: item.left + '%', color: item.color }"
+          class="viewport"
+          @click="handleScreenClick"
         >
-          <component :is="item.icon" :size="18" />
-          <span>{{ item.sender }}</span>
-        </div>
-      </div>
+          <video
+            v-if="videoUrl"
+            ref="videoRef"
+            :src="videoUrl"
+            playsinline
+            @play="onVideoPlay"
+            @pause="onVideoPause"
+            @seeked="emitVideoEvent('seek')"
+          ></video>
 
-      <!-- Barre de contrôle givrée : visible en pause, masquée au clic sur Lecture, affichée au clic sur l'écran -->
-      <div
-        v-if="videoUrl"
-        :class="['frosted-overlay', { 'is-hidden': !showOverlay }]"
-        @click.stop
-      >
-        <button type="button" class="overlay-btn" @click="handleBarPlaybackClick">
-          <Pause v-if="isPlaying" :size="15" />
-          <Play v-else :size="15" />
-          <span>{{ isPlaying ? 'Pause' : 'Lecture' }}</span>
-        </button>
+          <div v-else class="viewport-empty">
+            <div class="empty-ring">
+              <Film :size="24" />
+            </div>
+            <p>Sélectionnez un fichier vidéo local pour démarrer la séance.</p>
+          </div>
 
-        <div class="reaction-strip">
-          <button
-            v-for="r in reactionOptions"
-            :key="r.id"
-            type="button"
-            class="reaction-btn"
-            :title="r.label"
-            @click="sendReaction(r.id)"
+          <!-- Réactions flottantes -->
+          <div class="floating-layer" aria-hidden="true">
+            <div
+              v-for="item in floatingReactions"
+              :key="item.id"
+              class="floating-chip"
+              :style="{ left: item.left + '%', color: item.color }"
+            >
+              <component :is="item.icon" :size="18" />
+              <span>{{ item.sender }}</span>
+            </div>
+          </div>
+
+          <!-- Barre de contrôle givrée unique -->
+          <div
+            v-if="videoUrl"
+            :class="['frosted-overlay', { 'is-hidden': !showOverlay }]"
+            @click.stop
           >
-            <component :is="r.icon" :size="15" :style="{ color: r.color }" />
-          </button>
+            <button type="button" class="overlay-btn" @click="handleBarPlaybackClick">
+              <Pause v-if="isPlaying" :size="15" />
+              <Play v-else :size="15" />
+              <span>{{ isPlaying ? 'Pause' : 'Lecture' }}</span>
+            </button>
+
+            <div class="reaction-strip">
+              <button
+                v-for="r in reactionOptions"
+                :key="r.id"
+                type="button"
+                class="reaction-btn"
+                :title="r.label"
+                @click="sendReaction(r.id)"
+              >
+                <component :is="r.icon" :size="15" :style="{ color: r.color }" />
+              </button>
+            </div>
+          </div>
         </div>
-      </div>
-    </div>
 
         <div v-if="!isWideMode" class="participants-section">
           <div class="participants-header">
@@ -898,12 +1028,11 @@ onUnmounted(() => {
   --glass-bg: rgba(255, 255, 255, 0.66);
   --glass-bg-strong: rgba(255, 255, 255, 0.84);
   --glass-border: rgba(255, 255, 255, 0.9);
-  --hairline: #0902c7;
+  --hairline: rgba(15, 23, 42, 0.09);
   --ink-primary: #0f172a;
   --ink-secondary: #475569;
   --blue-accent: #0284c7;
   --blue-accent-hover: #0369a1;
-  --green-accent: #16a34a;
 
   min-height: 100vh;
   background-color: #eef5fb;
@@ -1003,8 +1132,8 @@ onUnmounted(() => {
   align-self: flex-start;
   font-size: 0.75rem;
   font-weight: 600;
-  color: white;
-  background-color: #0a95f1;
+  color: var(--blue-accent-hover);
+  background-color: #e0f2fe;
   padding: 5px 11px;
   border-radius: 999px;
 }
@@ -1013,8 +1142,6 @@ onUnmounted(() => {
   font-size: 1.45rem;
   line-height: 1.25;
   letter-spacing: -0.02em;
-  color:#0a95f1;
-
 }
 
 .description {
@@ -1107,7 +1234,7 @@ button:active:not(:disabled),
 }
 
 .frosted-btn.ready-active,
-.frosted-btn.cam-active {
+.frosted-btn.media-active {
   background-color: #dcfce7;
   border-color: #86efac;
   color: #15803d;
@@ -1119,7 +1246,7 @@ button:active:not(:disabled),
   color: var(--blue-accent-hover);
 }
 
-.cam-error {
+.media-error {
   font-size: 0.78rem;
   color: #b91c1c;
 }
@@ -1161,8 +1288,8 @@ button:active:not(:disabled),
 
 .cam-strip {
   display: flex;
-
   flex-wrap: wrap;
+  align-items: center;
   gap: 10px;
 }
 
@@ -1196,12 +1323,24 @@ button:active:not(:disabled),
   border-radius: 6px;
   font-size: 0.62rem;
   font-weight: 500;
-  letter-spacing: 0.01em;
   color: rgba(255, 255, 255, 0.88);
   background: rgba(15, 23, 42, 0.38);
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
   pointer-events: none;
+}
+
+.mic-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  background-color: #dcfce7;
+  color: #15803d;
+  border: 1px solid #86efac;
 }
 
 .viewport {
@@ -1246,6 +1385,7 @@ button:active:not(:disabled),
   align-items: center;
   justify-content: center;
 }
+
 .frosted-overlay {
   position: absolute;
   left: 12px;
@@ -1402,7 +1542,6 @@ button:active:not(:disabled),
 .chat-top h2 {
   font-size: 0.95rem;
   font-weight: 700;
-  color:#0902c7;
 }
 
 .chat-stream {

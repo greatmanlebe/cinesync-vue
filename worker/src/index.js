@@ -1,5 +1,11 @@
 import { DurableObject } from 'cloudflare:workers'
 
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type'
+}
+
 export class WatchRoom extends DurableObject {
   async fetch(request) {
     if (request.headers.get('Upgrade') !== 'websocket') {
@@ -15,7 +21,8 @@ export class WatchRoom extends DurableObject {
       user: 'Membre',
       ready: false,
       hasFile: false,
-      camOn: false
+      camOn: false,
+      micOn: false
     })
 
     return new Response(null, { status: 101, webSocket: client })
@@ -59,7 +66,6 @@ export class WatchRoom extends DurableObject {
       return
     }
 
-    // Relayer les événements (video-sync, chat-msg, reaction, rtc-*) aux autres participants
     this.broadcast(msg, ws)
   }
 
@@ -76,12 +82,56 @@ export class WatchRoom extends DurableObject {
   }
 }
 
+async function createCloudflareTurnServers(env) {
+  const fallbackServers = [{ urls: 'stun:stun.cloudflare.com:3478' }]
+
+  if (!env.TURN_KEY_ID || !env.TURN_API_TOKEN) {
+    return fallbackServers
+  }
+
+  const endpoint = `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(env.TURN_KEY_ID)}/credentials/generate`
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${env.TURN_API_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ ttl: 86400 })
+  })
+
+  if (!res.ok) {
+    return fallbackServers
+  }
+
+  const data = await res.json()
+  if (data?.iceServers) {
+    return Array.isArray(data.iceServers) ? data.iceServers : [data.iceServers]
+  }
+
+  return fallbackServers
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url)
 
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: CORS_HEADERS })
+    }
+
     if (url.pathname === '/health') {
-      return new Response('OK', { status: 200 })
+      return new Response('OK', { status: 200, headers: CORS_HEADERS })
+    }
+
+    if (url.pathname === '/turn-credentials') {
+      const iceServers = await createCloudflareTurnServers(env)
+      return new Response(JSON.stringify({ iceServers }), {
+        status: 200,
+        headers: {
+          ...CORS_HEADERS,
+          'Content-Type': 'application/json'
+        }
+      })
     }
 
     const room = (url.searchParams.get('room') || 'DEFAULT').trim().toUpperCase()
